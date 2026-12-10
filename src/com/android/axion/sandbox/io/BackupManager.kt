@@ -18,6 +18,7 @@ package com.android.axion.sandbox.io
 import android.app.AxSandboxManager
 import android.content.Context
 import android.net.Uri
+import android.os.UserHandle
 import android.util.Log
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -54,36 +55,36 @@ class BackupManager(private val context: Context) {
             root.put("timestamp", System.currentTimeMillis())
 
             val appsArray = JSONArray()
-            val lockablePackages = sandboxManager.getLockablePackages() ?: emptyList()
-            val hiddenPackages = sandboxManager.getHiddenPackages() ?: emptyList()
+            val lockablePackages = sandboxManager.getLockablePackages(UserHandle.myUserId()) ?: emptyList()
+            val hiddenPackages = sandboxManager.getHiddenPackages(UserHandle.myUserId()) ?: emptyList()
             val allPackages = (lockablePackages + hiddenPackages).toSet()
 
             for (packageName in allPackages) {
                 val appObj = JSONObject()
                 appObj.put("packageName", packageName)
-                
-                val isLocked = try { sandboxManager.getAppLockState(packageName).hasAppLock() } catch (e: Exception) { false }
-                val isHidden = try { sandboxManager.isPackageHidden(packageName) ?: false } catch (e: Exception) { false }
-                val isSandboxed = try { sandboxManager.isPackageSandboxed(packageName) ?: false } catch (e: Exception) { false }
-                
+
+                val isLocked = try { sandboxManager.getAppLockState(packageName, UserHandle.myUserId()).hasAppLock() } catch (e: Exception) { false }
+                val isHidden = try { sandboxManager.isPackageHidden(packageName, UserHandle.myUserId()) ?: false } catch (e: Exception) { false }
+                val isSandboxed = try { sandboxManager.isPackageSandboxed(packageName, UserHandle.myUserId()) ?: false } catch (e: Exception) { false }
+
                 appObj.put("isLocked", isLocked)
                 appObj.put("isHidden", isHidden)
                 appObj.put("isSandboxed", isSandboxed)
 
                 if (isSandboxed) {
-                    val gids = sandboxManager.getRestrictedGids(packageName)
+                    val gids = sandboxManager.getRestrictedGids(packageName, UserHandle.myUserId())
                     if (gids != null && gids.isNotEmpty()) {
                         val gidsArray = JSONArray()
                         gids.forEach { gidsArray.put(it) }
                         appObj.put("restrictedGids", gidsArray)
                     }
 
-                    val isolation = sandboxManager.isSandboxDataIsolationEnabled(packageName)
+                    val isolation = sandboxManager.isSandboxDataIsolationEnabled(packageName, UserHandle.myUserId())
                     appObj.put("dataIsolation", isolation)
 
                     val spoofObj = JSONObject()
                     for (key in SPOOF_KEYS) {
-                        if (sandboxManager.isSpoofSettingEnabled(packageName, key)) {
+                        if (sandboxManager.isSpoofSettingEnabled(packageName, key, UserHandle.myUserId())) {
                             spoofObj.put(key, true)
                         }
                     }
@@ -130,7 +131,7 @@ class BackupManager(private val context: Context) {
                 try {
                     val appObj = appsArray.getJSONObject(i)
                     val packageName = appObj.getString("packageName")
-                    
+
                     // Skip if the package is not installed on this device
                     try {
                         pm.getPackageInfo(packageName, 0)
@@ -138,43 +139,43 @@ class BackupManager(private val context: Context) {
                         Log.w(TAG, "Skipping config for uninstalled package: $packageName")
                         continue
                     }
-                    
+
                     val isLocked = appObj.optBoolean("isLocked", false)
                     val isHidden = appObj.optBoolean("isHidden", false)
                     val isSandboxed = appObj.optBoolean("isSandboxed", false)
 
                     if (isLocked) {
-                        sandboxManager.addLockedApp(packageName)
+                        sandboxManager.addLockedApp(packageName, UserHandle.myUserId())
                     } else {
-                        sandboxManager.removeLockedApp(packageName)
+                        sandboxManager.removeLockedApp(packageName, UserHandle.myUserId())
                     }
 
-                    sandboxManager.setPackageHidden(packageName, isHidden)
+                    sandboxManager.setPackageHidden(packageName, isHidden, UserHandle.myUserId())
 
                     if (isSandboxed) {
-                        sandboxManager.addSandboxedPackage(packageName)
-                        
+                        sandboxManager.addSandboxedPackage(packageName, UserHandle.myUserId())
+
                         val gidsArray = appObj.optJSONArray("restrictedGids")
                         if (gidsArray != null) {
                             val gids = IntArray(gidsArray.length())
                             for (j in 0 until gidsArray.length()) {
                                 gids[j] = gidsArray.getInt(j)
                             }
-                            sandboxManager.setRestrictedGids(packageName, gids)
+                            sandboxManager.setRestrictedGids(packageName, gids, UserHandle.myUserId())
                         } else {
-                            sandboxManager.setRestrictedGids(packageName, intArrayOf())
+                            sandboxManager.setRestrictedGids(packageName, intArrayOf(), UserHandle.myUserId())
                         }
 
                         val isolation = appObj.optBoolean("dataIsolation", false)
-                        sandboxManager.setSandboxDataIsolationEnabled(packageName, isolation)
+                        sandboxManager.setSandboxDataIsolationEnabled(packageName, isolation, UserHandle.myUserId())
 
                         val spoofObj = appObj.optJSONObject("spoofSettings")
                         for (key in SPOOF_KEYS) {
                             val enabled = spoofObj?.optBoolean(key, false) ?: false
-                            sandboxManager.setSpoofSettingEnabled(packageName, key, enabled)
+                            sandboxManager.setSpoofSettingEnabled(packageName, key, enabled, UserHandle.myUserId())
                         }
                     } else {
-                        sandboxManager.removeSandboxedPackage(packageName)
+                        sandboxManager.removeSandboxedPackage(packageName, UserHandle.myUserId())
                     }
                 } catch (e: Throwable) {
                     Log.e(TAG, "Error importing config for an app entry", e)
