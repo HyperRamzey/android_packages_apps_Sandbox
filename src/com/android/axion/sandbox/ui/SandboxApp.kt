@@ -15,9 +15,11 @@
  */
 package com.android.axion.sandbox.ui
 
+import android.app.AxSandboxManager
 import android.content.Context
 import android.content.pm.PackageManager
 import android.graphics.drawable.Drawable
+import android.os.UserHandle
 import android.util.Log
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateFloatAsState
@@ -138,11 +140,14 @@ import java.util.Date
 import java.util.Locale
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
 private const val TAG = "SandboxApp"
 private const val SANDBOX_CONFIG_KEY = "sandbox_config"
 private const val SHEET_HEIGHT_FRACTION = 0.75f
+private val restrictedGidsMutex = Mutex()
 
 data class AppInfo(
     val packageName: String,
@@ -179,14 +184,20 @@ fun SandboxApp(
 
     val appsState = rememberAppList(AppFilter.ALL, AppFilter.NO_OVERLAYS)
     var refreshKey by remember { mutableStateOf(0) }
-    val sandboxManager = remember { context.getSystemService(Context.AX_SANDBOX_SERVICE) as? android.app.AxSandboxManager }
+    val userId = remember { UserHandle.myUserId() }
+    val sandboxManager = remember { context.getSystemService(Context.AX_SANDBOX_SERVICE) as? AxSandboxManager }
 
-    val apps by remember(appsState.value, refreshKey) {
-        derivedStateOf {
-            appsState.value.map { entry ->
-                val isLocked = try { sandboxManager?.getAppLockState(entry.packageName, android.os.UserHandle.myUserId())?.hasAppLock() ?: false } catch (e: Exception) { false }
-                val isHidden = try { sandboxManager?.isPackageHidden(entry.packageName, android.os.UserHandle.myUserId()) ?: false } catch (e: Exception) { false }
-                val isSandboxed = try { sandboxManager?.isPackageSandboxed(entry.packageName, android.os.UserHandle.myUserId()) ?: false } catch (e: Exception) { false }
+    var apps by remember { mutableStateOf<List<AppInfo>>(emptyList()) }
+    var searchQuery by rememberSaveable { mutableStateOf("") }
+    var selectedApp by remember { mutableStateOf<AppInfo?>(null) }
+
+    LaunchedEffect(appsState.value, refreshKey, sandboxManager) {
+        val entries = appsState.value
+        val loaded = withContext(Dispatchers.IO) {
+            entries.map { entry ->
+                val isLocked = try { sandboxManager?.getAppLockState(entry.packageName, userId)?.hasAppLock() ?: false } catch (e: Exception) { false }
+                val isHidden = try { sandboxManager?.isPackageHidden(entry.packageName, userId) ?: false } catch (e: Exception) { false }
+                val isSandboxed = try { sandboxManager?.isPackageSandboxed(entry.packageName, userId) ?: false } catch (e: Exception) { false }
 
                 AppInfo(
                     packageName = entry.packageName,
@@ -200,10 +211,12 @@ fun SandboxApp(
                 )
             }
         }
+        apps = loaded
+        selectedApp?.let { selected ->
+            selectedApp = loaded.find { it.packageName == selected.packageName }
+        }
     }
-    val isLoading = appsState.value.isEmpty()
-    var searchQuery by rememberSaveable { mutableStateOf("") }
-    var selectedApp by remember { mutableStateOf<AppInfo?>(null) }
+    val isLoading = appsState.value.isEmpty() || apps.isEmpty()
 
     val pagerState = rememberPagerState(
         initialPage = selectedTabIndex,
@@ -216,9 +229,6 @@ fun SandboxApp(
 
     val reloadApps: () -> Unit = {
         refreshKey++
-        selectedApp?.let { selected ->
-            selectedApp = apps.find { it.packageName == selected.packageName }
-        }
     }
 
     val settingsFlow = rememberSettingsFlow(SettingsType.SECURE)
@@ -512,26 +522,30 @@ fun SandboxApp(
 @Composable
 private fun SandboxOptionsDropdown(
     app: AppInfo,
-    sandboxManager: android.app.AxSandboxManager?,
+    sandboxManager: AxSandboxManager?,
     onSandboxToggle: (AppInfo) -> Unit
 ) {
     val scope = rememberCoroutineScope()
+    val userId = remember { UserHandle.myUserId() }
     val accentColor = MaterialTheme.colorScheme.secondary
     var expanded by rememberSaveable { mutableStateOf(app.isSandboxed) }
 
-    var restrictInternet by remember(app.packageName) {
-        val gids = sandboxManager?.getRestrictedGids(app.packageName, android.os.UserHandle.myUserId())
-        mutableStateOf(gids != null && gids.contains(android.app.AxSandboxManager.GID_INET))
-    }
+    var restrictInternet by remember(app.packageName) { mutableStateOf(false) }
+    var restrictStorage by remember(app.packageName) { mutableStateOf(false) }
+    var dataIsolation by remember(app.packageName) { mutableStateOf(false) }
 
-    var restrictStorage by remember(app.packageName) {
-        val gids = sandboxManager?.getRestrictedGids(app.packageName, android.os.UserHandle.myUserId())
-        val storageGids = android.app.AxSandboxManager.STORAGE_GIDS
-        mutableStateOf(gids != null && storageGids.any { gids.contains(it) })
-    }
-
-    var dataIsolation by remember(app.packageName) {
-        mutableStateOf(sandboxManager?.isSandboxDataIsolationEnabled(app.packageName, android.os.UserHandle.myUserId()) == true)
+    LaunchedEffect(app.packageName, sandboxManager) {
+        if (sandboxManager == null) return@LaunchedEffect
+        val (inet, storage, isolation) = withContext(Dispatchers.IO) {
+            val gids = sandboxManager.getRestrictedGids(app.packageName, userId)
+            val hasInet = gids != null && gids.contains(AxSandboxManager.GID_INET)
+            val hasStorage = gids != null && AxSandboxManager.STORAGE_GIDS.any { gids.contains(it) }
+            val hasIsolation = sandboxManager.isSandboxDataIsolationEnabled(app.packageName, userId)
+            Triple(hasInet, hasStorage, hasIsolation)
+        }
+        restrictInternet = inet
+        restrictStorage = storage
+        dataIsolation = isolation
     }
 
     PreferenceGroup(
@@ -554,18 +568,21 @@ private fun SandboxOptionsDropdown(
                 checked = restrictInternet,
                 onCheckedChange = {
                     if (sandboxManager == null) return@SwitchPreference
-                    restrictInternet = !restrictInternet
+                    val newValue = !restrictInternet
+                    restrictInternet = newValue
                     scope.launch(Dispatchers.IO) {
-                        val current = sandboxManager.getRestrictedGids(app.packageName, android.os.UserHandle.myUserId())
-                                ?.toMutableList() ?: mutableListOf()
-                        if (restrictInternet) {
-                            if (!current.contains(android.app.AxSandboxManager.GID_INET))
-                                current.add(android.app.AxSandboxManager.GID_INET)
-                        } else {
-                            current.remove(android.app.AxSandboxManager.GID_INET)
+                        restrictedGidsMutex.withLock {
+                            val current = sandboxManager.getRestrictedGids(app.packageName, userId)
+                                    ?.toMutableList() ?: mutableListOf()
+                            if (newValue) {
+                                if (!current.contains(AxSandboxManager.GID_INET))
+                                    current.add(AxSandboxManager.GID_INET)
+                            } else {
+                                current.remove(AxSandboxManager.GID_INET)
+                            }
+                            sandboxManager.setRestrictedGids(app.packageName,
+                                    current.toIntArray(), userId)
                         }
-                        sandboxManager.setRestrictedGids(app.packageName,
-                                current.toIntArray(), android.os.UserHandle.myUserId())
                     }
                 },
             )
@@ -577,20 +594,23 @@ private fun SandboxOptionsDropdown(
                 checked = restrictStorage,
                 onCheckedChange = {
                     if (sandboxManager == null) return@SwitchPreference
-                    restrictStorage = !restrictStorage
+                    val newValue = !restrictStorage
+                    restrictStorage = newValue
                     scope.launch(Dispatchers.IO) {
-                        val current = sandboxManager.getRestrictedGids(app.packageName, android.os.UserHandle.myUserId())
-                                ?.toMutableList() ?: mutableListOf()
-                        val storageGids = android.app.AxSandboxManager.STORAGE_GIDS
-                        if (restrictStorage) {
-                            for (gid in storageGids) {
-                                if (!current.contains(gid)) current.add(gid)
+                        restrictedGidsMutex.withLock {
+                            val current = sandboxManager.getRestrictedGids(app.packageName, userId)
+                                    ?.toMutableList() ?: mutableListOf()
+                            val storageGids = AxSandboxManager.STORAGE_GIDS
+                            if (newValue) {
+                                for (gid in storageGids) {
+                                    if (!current.contains(gid)) current.add(gid)
+                                }
+                            } else {
+                                current.removeAll(storageGids.toSet())
                             }
-                        } else {
-                            current.removeAll(storageGids.toSet())
+                            sandboxManager.setRestrictedGids(app.packageName,
+                                    current.toIntArray(), userId)
                         }
-                        sandboxManager.setRestrictedGids(app.packageName,
-                                current.toIntArray(), android.os.UserHandle.myUserId())
                     }
                 },
             )
@@ -602,10 +622,11 @@ private fun SandboxOptionsDropdown(
                 checked = dataIsolation,
                 onCheckedChange = {
                     if (sandboxManager == null) return@SwitchPreference
-                    dataIsolation = !dataIsolation
+                    val newValue = !dataIsolation
+                    dataIsolation = newValue
                     scope.launch(Dispatchers.IO) {
                         sandboxManager.setSandboxDataIsolationEnabled(
-                                app.packageName, dataIsolation, android.os.UserHandle.myUserId())
+                                app.packageName, newValue, userId)
                     }
                 },
             )
@@ -642,24 +663,31 @@ private val SPOOF_ACCESSIBILITY_KEYS = listOf(
 @Composable
 private fun SpoofSettingsDropdown(
     app: AppInfo,
-    sandboxManager: android.app.AxSandboxManager?
+    sandboxManager: AxSandboxManager?
 ) {
     if (sandboxManager == null) return
 
     val scope = rememberCoroutineScope()
+    val userId = remember { UserHandle.myUserId() }
     val accentColor = MaterialTheme.colorScheme.tertiary
     var expanded by rememberSaveable { mutableStateOf(false) }
 
-    val enabledSettings = remember(app.packageName) {
-        mutableStateMapOf<String, Boolean>().apply {
-            SPOOF_SETTINGS.forEach { entry ->
-                put(entry.key, sandboxManager.isSpoofSettingEnabled(
-                        app.packageName, entry.key, android.os.UserHandle.myUserId()))
+    val enabledSettings = remember(app.packageName) { mutableStateMapOf<String, Boolean>() }
+
+    LaunchedEffect(app.packageName, sandboxManager) {
+        val loaded = withContext(Dispatchers.IO) {
+            buildMap {
+                SPOOF_SETTINGS.forEach { entry ->
+                    put(entry.key, sandboxManager.isSpoofSettingEnabled(
+                            app.packageName, entry.key, userId))
+                }
+                put("accessibility_spoof", SPOOF_ACCESSIBILITY_KEYS.all { key ->
+                    sandboxManager.isSpoofSettingEnabled(app.packageName, key, userId)
+                })
             }
-            put("accessibility_spoof", SPOOF_ACCESSIBILITY_KEYS.all { key ->
-                sandboxManager.isSpoofSettingEnabled(app.packageName, key, android.os.UserHandle.myUserId())
-            })
         }
+        enabledSettings.clear()
+        enabledSettings.putAll(loaded)
     }
 
     val hasAnyEnabled by remember { derivedStateOf { enabledSettings.values.any { it } } }
@@ -681,7 +709,7 @@ private fun SpoofSettingsDropdown(
                         enabledSettings[entry.key] = newValue
                         scope.launch(Dispatchers.IO) {
                             sandboxManager.setSpoofSettingEnabled(
-                                    app.packageName, entry.key, newValue, android.os.UserHandle.myUserId())
+                                    app.packageName, entry.key, newValue, userId)
                         }
                     },
                 )
@@ -699,7 +727,7 @@ private fun SpoofSettingsDropdown(
                     scope.launch(Dispatchers.IO) {
                         SPOOF_ACCESSIBILITY_KEYS.forEach { key ->
                             sandboxManager.setSpoofSettingEnabled(
-                                    app.packageName, key, newValue, android.os.UserHandle.myUserId())
+                                    app.packageName, key, newValue, userId)
                         }
                     }
                 },
@@ -1870,8 +1898,9 @@ private fun NotificationItem(
 
 private suspend fun toggleAppLock(context: Context, packageName: String, lock: Boolean) = withContext(Dispatchers.IO) {
     try {
-        val sandboxManager = context.getSystemService(Context.AX_SANDBOX_SERVICE) as? android.app.AxSandboxManager ?: return@withContext
-        if (lock) sandboxManager.addLockedApp(packageName, android.os.UserHandle.myUserId()) else sandboxManager.removeLockedApp(packageName, android.os.UserHandle.myUserId())
+        val sandboxManager = context.getSystemService(Context.AX_SANDBOX_SERVICE) as? AxSandboxManager ?: return@withContext
+        val userId = UserHandle.myUserId()
+        if (lock) sandboxManager.addLockedApp(packageName, userId) else sandboxManager.removeLockedApp(packageName, userId)
     } catch (e: Exception) {
         Log.e(TAG, "Error toggling app lock for $packageName", e)
     }
@@ -1879,8 +1908,8 @@ private suspend fun toggleAppLock(context: Context, packageName: String, lock: B
 
 private suspend fun toggleAppHidden(context: Context, packageName: String, hidden: Boolean) = withContext(Dispatchers.IO) {
     try {
-        val sandboxManager = context.getSystemService(Context.AX_SANDBOX_SERVICE) as? android.app.AxSandboxManager ?: return@withContext
-        sandboxManager.setPackageHidden(packageName, hidden, android.os.UserHandle.myUserId())
+        val sandboxManager = context.getSystemService(Context.AX_SANDBOX_SERVICE) as? AxSandboxManager ?: return@withContext
+        sandboxManager.setPackageHidden(packageName, hidden, UserHandle.myUserId())
     } catch (e: Exception) {
         Log.e(TAG, "Error toggling app hidden for $packageName", e)
     }
@@ -1888,8 +1917,9 @@ private suspend fun toggleAppHidden(context: Context, packageName: String, hidde
 
 private suspend fun toggleAppSandboxed(context: Context, packageName: String, sandboxed: Boolean) = withContext(Dispatchers.IO) {
     try {
-        val sandboxManager = context.getSystemService(Context.AX_SANDBOX_SERVICE) as? android.app.AxSandboxManager ?: return@withContext
-        if (sandboxed) sandboxManager.addSandboxedPackage(packageName, android.os.UserHandle.myUserId()) else sandboxManager.removeSandboxedPackage(packageName, android.os.UserHandle.myUserId())
+        val sandboxManager = context.getSystemService(Context.AX_SANDBOX_SERVICE) as? AxSandboxManager ?: return@withContext
+        val userId = UserHandle.myUserId()
+        if (sandboxed) sandboxManager.addSandboxedPackage(packageName, userId) else sandboxManager.removeSandboxedPackage(packageName, userId)
     } catch (e: Exception) {
         Log.e(TAG, "Error toggling app sandboxed for $packageName", e)
     }
